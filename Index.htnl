@@ -2,158 +2,165 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trip Delay Tracker</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trip Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
- body{font-family:sans-serif;margin:0;padding:16px;background:#f4f6f8;color:#222}
- h1{font-size:20px;margin:0 0 12px}
- .card{background:#fff;border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
- button{font-size:16px;padding:12px 16px;border:0;border-radius:10px;margin:4px 4px 4px 0;background:#0b7a4b;color:#fff}
- button.red{background:#c62828}
- button.grey{background:#555}
- .big{font-size:28px;font-weight:bold}
- .delay{background:#fff3cd}
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Arial, sans-serif; background: #111; color: #eee; }
+  header { padding: 10px 14px; background: #1b1b1b; }
+  h1 { margin: 0; font-size: 18px; }
+  #controls { display: flex; gap: 8px; padding: 10px 14px; flex-wrap: wrap; background: #1b1b1b; }
+  button { padding: 10px 14px; border: 0; border-radius: 6px; font-size: 15px; color: #fff; }
+  #startBtn { background: #1e9e4a; }
+  #stopBtn { background: #c0392b; }
+  #pdfBtn { background: #2d6cdf; }
+  #info { padding: 6px 14px; font-size: 14px; background: #1b1b1b; }
+  #map { height: 55vh; width: 100%; }
+  #report { padding: 12px 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid #333; padding: 6px 4px; text-align: left; }
+  .legend span { display: inline-block; margin-right: 12px; font-size: 12px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
 </style>
 </head>
 <body>
-<h1>Trip Delay Tracker</h1>
-
-<div class="card">
- <button id="startBtn">Start trip</button>
- <button id="endBtn" class="red" disabled>End trip</button>
+<header><h1>Trip Tracker</h1></header>
+<div id="controls">
+  <button id="startBtn">Start trip</button>
+  <button id="stopBtn">Stop trip</button>
+  <button id="pdfBtn">Save / Print report</button>
+</div>
+<div id="info">Speed: <b id="speed">0</b> km/h &nbsp; Distance: <b id="dist">0.00</b> km &nbsp; Status: <b id="status">Not started</b></div>
+<div id="info" class="legend">
+  <span><i class="dot" style="background:#e74c3c"></i>Below 10 km/h</span>
+  <span><i class="dot" style="background:#f39c12"></i>10 to 30</span>
+  <span><i class="dot" style="background:#2ecc71"></i>Above 30</span>
+</div>
+<div id="map"></div>
+<div id="report">
+  <h3>Slow spots report</h3>
+  <table>
+    <thead><tr><th>#</th><th>Place</th><th>Time</th><th>Speed</th><th>Km from start</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
 </div>
 
-<div class="card">
- <div>Speed</div><div class="big" id="speed">0 km/h</div>
- <div>Distance: <span id="dist">0.00</span> km</div>
- <div>Time: <span id="time">00:00</span></div>
- <div id="status">Not started</div>
-</div>
-
-<div class="card delay" id="reasonCard" style="display:none">
- <div>You are stopped or very slow. Reason?</div>
- <button data-r="Traffic">Traffic</button>
- <button data-r="Signal">Signal</button>
- <button data-r="Level crossing">Level crossing</button>
- <button data-r="Other" class="grey">Other</button>
-</div>
-
-<div class="card" id="report" style="display:none"></div>
-
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const SLOW_KMH = 5;
-const SLOW_SECONDS = 20;
+  var SLOW_LIMIT = 15;      // km/h, below this counts as a slow spot
+  var MIN_GAP_METERS = 150; // do not log two slow spots closer than this
 
-let watchId = null, startTime = 0, lastPos = null, totalM = 0;
-let slowSince = null, currentStop = null, stops = [], timer = null;
+  var map = L.map('map').setView([8.8932, 76.6141], 12); // Kollam
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
 
-const $ = id => document.getElementById(id);
+  var watchId = null;
+  var lastPoint = null;
+  var totalKm = 0;
+  var slowCount = 0;
+  var lastSlowPoint = null;
+  var tripLayer = L.layerGroup().addTo(map);
+  var meMarker = null;
 
-function distM(a, b) {
- const R = 6371000, rad = x => x * Math.PI / 180;
- const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
- const h = Math.sin(dLat/2)**2 + Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLon/2)**2;
- return 2 * R * Math.asin(Math.sqrt(h));
-}
-
-function fmt(sec) {
- const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
- return String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
-}
-
-function onPos(p) {
- const now = Date.now();
- const pos = { lat: p.coords.latitude, lon: p.coords.longitude, t: now };
- let kmh = p.coords.speed != null ? p.coords.speed * 3.6 : 0;
- if (p.coords.speed == null && lastPos) {
-  const dt = (now - lastPos.t) / 1000;
-  if (dt > 0) kmh = distM(lastPos, pos) / dt * 3.6;
- }
- if (lastPos) {
-  const d = distM(lastPos, pos);
-  if (d > 3) totalM += d;
- }
- lastPos = pos;
- $('speed').textContent = Math.round(kmh) + ' km/h';
- $('dist').textContent = (totalM / 1000).toFixed(2);
-
- if (kmh < SLOW_KMH) {
-  if (!slowSince) slowSince = now;
-  if (!currentStop && (now - slowSince) / 1000 >= SLOW_SECONDS) {
-   currentStop = { start: slowSince, lat: pos.lat, lon: pos.lon, reason: 'Not tagged' };
-   $('reasonCard').style.display = 'block';
-   $('status').textContent = 'Delay detected';
+  function colorFor(kmh) {
+    if (kmh < 10) return '#e74c3c';
+    if (kmh < 30) return '#f39c12';
+    return '#2ecc71';
   }
- } else {
-  slowSince = null;
-  if (currentStop) {
-   currentStop.end = now;
-   stops.push(currentStop);
-   currentStop = null;
-   $('reasonCard').style.display = 'none';
-   $('status').textContent = 'Moving';
+
+  function distMeters(a, b) {
+    return map.distance([a.lat, a.lng], [b.lat, b.lng]);
   }
- }
-}
 
-function startTrip() {
- if (!navigator.geolocation) { alert('GPS not available'); return; }
- stops = []; totalM = 0; lastPos = null; slowSince = null; currentStop = null;
- startTime = Date.now();
- $('report').style.display = 'none';
- $('startBtn').disabled = true;
- $('endBtn').disabled = false;
- $('status').textContent = 'Moving';
- watchId = navigator.geolocation.watchPosition(onPos,
-  e => { $('status').textContent = 'GPS error: ' + e.message; },
-  { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 });
- timer = setInterval(() => { $('time').textContent = fmt((Date.now() - startTime) / 1000); }, 1000);
-}
+  async function placeName(lat, lng) {
+    try {
+      var url = 'https://nominatim.openstreetmap.org/reverse?format=json&zoom=16&lat=' + lat + '&lon=' + lng;
+      var res = await fetch(url, { headers: { 'Accept-Language': 'en' } });
+      var data = await res.json();
+      var a = data.address || {};
+      return a.suburb || a.village || a.town || a.neighbourhood || a.road || (data.display_name || '').split(',')[0] || 'Unknown';
+    } catch (e) {
+      return lat.toFixed(4) + ', ' + lng.toFixed(4);
+    }
+  }
 
-function endTrip() {
- navigator.geolocation.clearWatch(watchId);
- clearInterval(timer);
- if (currentStop) { currentStop.end = Date.now(); stops.push(currentStop); currentStop = null; }
- $('reasonCard').style.display = 'none';
- $('startBtn').disabled = false;
- $('endBtn').disabled = true;
- $('status').textContent = 'Trip ended';
- showReport();
-}
+  async function logSlowSpot(p, kmh) {
+    if (lastSlowPoint && distMeters(lastSlowPoint, p) < MIN_GAP_METERS) return;
+    lastSlowPoint = p;
+    slowCount++;
+    var n = slowCount;
+    L.marker([p.lat, p.lng]).addTo(tripLayer).bindPopup('Slow spot ' + n + ': ' + kmh.toFixed(0) + ' km/h');
+    var tr = document.createElement('tr');
+    var time = new Date().toLocaleTimeString();
+    tr.innerHTML = '<td>' + n + '</td><td>...</td><td>' + time + '</td><td>' + kmh.toFixed(0) + ' km/h</td><td>' + totalKm.toFixed(2) + '</td>';
+    document.getElementById('rows').appendChild(tr);
+    var name = await placeName(p.lat, p.lng);
+    tr.children[1].textContent = name;
+  }
 
-function showReport() {
- const totalSec = (Date.now() - startTime) / 1000;
- let delaySec = 0, rows = '';
- const byReason = {};
- stops.forEach((s, i) => {
-  const sec = (s.end - s.start) / 1000;
-  delaySec += sec;
-  byReason[s.reason] = (byReason[s.reason] || 0) + sec;
-  const when = new Date(s.start).toLocaleTimeString();
-  const map = 'https://www.google.com/maps?q=' + s.lat + ',' + s.lon;
-  rows += '<li>' + when + ' - ' + fmt(sec) + ' - ' + s.reason + ' - <a href="' + map + '" target="_blank">map</a></li>';
- });
- let reasons = '';
- for (const r in byReason) reasons += '<li>' + r + ': ' + fmt(byReason[r]) + '</li>';
- $('report').innerHTML =
-  '<h2>Trip report</h2>' +
-  '<div>Distance: ' + (totalM/1000).toFixed(2) + ' km</div>' +
-  '<div>Total time: ' + fmt(totalSec) + '</div>' +
-  '<div>Time lost in delays: ' + fmt(delaySec) + '</div>' +
-  '<div>Moving time: ' + fmt(totalSec - delaySec) + '</div>' +
-  '<h3>Delay by reason</h3><ul>' + (reasons || '<li>No delays</li>') + '</ul>' +
-  '<h3>Each delay</h3><ul>' + (rows || '<li>None</li>') + '</ul>';
- $('report').style.display = 'block';
-}
+  function onPosition(pos) {
+    var p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    var kmh = pos.coords.speed != null ? pos.coords.speed * 3.6 : 0;
 
-$('startBtn').onclick = startTrip;
-$('endBtn').onclick = endTrip;
-$('reasonCard').addEventListener('click', e => {
- if (e.target.dataset.r && currentStop) {
-  currentStop.reason = e.target.dataset.r;
-  $('reasonCard').style.display = 'none';
- }
-});
+    if (lastPoint) {
+      var d = distMeters(lastPoint, p);
+      if (pos.coords.speed == null) {
+        var dt = (pos.timestamp - lastPoint.t) / 1000;
+        if (dt > 0) kmh = (d / dt) * 3.6;
+      }
+      if (d > 3) {
+        totalKm += d / 1000;
+        L.polyline([[lastPoint.lat, lastPoint.lng], [p.lat, p.lng]], { color: colorFor(kmh), weight: 6 }).addTo(tripLayer);
+      }
+    }
+    p.t = pos.timestamp;
+    lastPoint = p;
+
+    document.getElementById('speed').textContent = kmh.toFixed(0);
+    document.getElementById('dist').textContent = totalKm.toFixed(2);
+
+    if (!meMarker) {
+      meMarker = L.circleMarker([p.lat, p.lng], { radius: 8, color: '#2d6cdf', fillOpacity: 1 }).addTo(map);
+    } else {
+      meMarker.setLatLng([p.lat, p.lng]);
+    }
+    map.setView([p.lat, p.lng]);
+
+    if (kmh < SLOW_LIMIT) logSlowSpot(p, kmh);
+  }
+
+  function onError(err) {
+    document.getElementById('status').textContent = 'GPS error: ' + err.message;
+  }
+
+  document.getElementById('startBtn').onclick = function () {
+    if (!navigator.geolocation) {
+      alert('GPS not supported in this browser');
+      return;
+    }
+    if (watchId !== null) return;
+    tripLayer.clearLayers();
+    document.getElementById('rows').innerHTML = '';
+    lastPoint = null; lastSlowPoint = null; totalKm = 0; slowCount = 0;
+    document.getElementById('status').textContent = 'Tracking';
+    watchId = navigator.geolocation.watchPosition(onPosition, onError, {
+      enableHighAccuracy: true, maximumAge: 0, timeout: 15000
+    });
+  };
+
+  document.getElementById('stopBtn').onclick = function () {
+    if (watchId !== null) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+    }
+    document.getElementById('status').textContent = 'Stopped';
+  };
+
+  document.getElementById('pdfBtn').onclick = function () {
+    window.print();
+  };
 </script>
 </body>
 </html>
