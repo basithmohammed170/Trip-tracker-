@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip Delay Tracker</title>
+<style>
+ body{font-family:sans-serif;margin:0;padding:16px;background:#f4f6f8;color:#222}
+ h1{font-size:20px;margin:0 0 12px}
+ .card{background:#fff;border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+ button{font-size:16px;padding:12px 16px;border:0;border-radius:10px;margin:4px 4px 4px 0;background:#0b7a4b;color:#fff}
+ button.red{background:#c62828}
+ button.grey{background:#555}
+ .big{font-size:28px;font-weight:bold}
+ .delay{background:#fff3cd}
+</style>
+</head>
+<body>
+<h1>Trip Delay Tracker</h1>
+
+<div class="card">
+ <button id="startBtn">Start trip</button>
+ <button id="endBtn" class="red" disabled>End trip</button>
+</div>
+
+<div class="card">
+ <div>Speed</div><div class="big" id="speed">0 km/h</div>
+ <div>Distance: <span id="dist">0.00</span> km</div>
+ <div>Time: <span id="time">00:00</span></div>
+ <div id="status">Not started</div>
+</div>
+
+<div class="card delay" id="reasonCard" style="display:none">
+ <div>You are stopped or very slow. Reason?</div>
+ <button data-r="Traffic">Traffic</button>
+ <button data-r="Signal">Signal</button>
+ <button data-r="Level crossing">Level crossing</button>
+ <button data-r="Other" class="grey">Other</button>
+</div>
+
+<div class="card" id="report" style="display:none"></div>
+
+<script>
+const SLOW_KMH = 5;
+const SLOW_SECONDS = 20;
+
+let watchId = null, startTime = 0, lastPos = null, totalM = 0;
+let slowSince = null, currentStop = null, stops = [], timer = null;
+
+const $ = id => document.getElementById(id);
+
+function distM(a, b) {
+ const R = 6371000, rad = x => x * Math.PI / 180;
+ const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+ const h = Math.sin(dLat/2)**2 + Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLon/2)**2;
+ return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function fmt(sec) {
+ const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+ return String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+}
+
+function onPos(p) {
+ const now = Date.now();
+ const pos = { lat: p.coords.latitude, lon: p.coords.longitude, t: now };
+ let kmh = p.coords.speed != null ? p.coords.speed * 3.6 : 0;
+ if (p.coords.speed == null && lastPos) {
+  const dt = (now - lastPos.t) / 1000;
+  if (dt > 0) kmh = distM(lastPos, pos) / dt * 3.6;
+ }
+ if (lastPos) {
+  const d = distM(lastPos, pos);
+  if (d > 3) totalM += d;
+ }
+ lastPos = pos;
+ $('speed').textContent = Math.round(kmh) + ' km/h';
+ $('dist').textContent = (totalM / 1000).toFixed(2);
+
+ if (kmh < SLOW_KMH) {
+  if (!slowSince) slowSince = now;
+  if (!currentStop && (now - slowSince) / 1000 >= SLOW_SECONDS) {
+   currentStop = { start: slowSince, lat: pos.lat, lon: pos.lon, reason: 'Not tagged' };
+   $('reasonCard').style.display = 'block';
+   $('status').textContent = 'Delay detected';
+  }
+ } else {
+  slowSince = null;
+  if (currentStop) {
+   currentStop.end = now;
+   stops.push(currentStop);
+   currentStop = null;
+   $('reasonCard').style.display = 'none';
+   $('status').textContent = 'Moving';
+  }
+ }
+}
+
+function startTrip() {
+ if (!navigator.geolocation) { alert('GPS not available'); return; }
+ stops = []; totalM = 0; lastPos = null; slowSince = null; currentStop = null;
+ startTime = Date.now();
+ $('report').style.display = 'none';
+ $('startBtn').disabled = true;
+ $('endBtn').disabled = false;
+ $('status').textContent = 'Moving';
+ watchId = navigator.geolocation.watchPosition(onPos,
+  e => { $('status').textContent = 'GPS error: ' + e.message; },
+  { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 });
+ timer = setInterval(() => { $('time').textContent = fmt((Date.now() - startTime) / 1000); }, 1000);
+}
+
+function endTrip() {
+ navigator.geolocation.clearWatch(watchId);
+ clearInterval(timer);
+ if (currentStop) { currentStop.end = Date.now(); stops.push(currentStop); currentStop = null; }
+ $('reasonCard').style.display = 'none';
+ $('startBtn').disabled = false;
+ $('endBtn').disabled = true;
+ $('status').textContent = 'Trip ended';
+ showReport();
+}
+
+function showReport() {
+ const totalSec = (Date.now() - startTime) / 1000;
+ let delaySec = 0, rows = '';
+ const byReason = {};
+ stops.forEach((s, i) => {
+  const sec = (s.end - s.start) / 1000;
+  delaySec += sec;
+  byReason[s.reason] = (byReason[s.reason] || 0) + sec;
+  const when = new Date(s.start).toLocaleTimeString();
+  const map = 'https://www.google.com/maps?q=' + s.lat + ',' + s.lon;
+  rows += '<li>' + when + ' - ' + fmt(sec) + ' - ' + s.reason + ' - <a href="' + map + '" target="_blank">map</a></li>';
+ });
+ let reasons = '';
+ for (const r in byReason) reasons += '<li>' + r + ': ' + fmt(byReason[r]) + '</li>';
+ $('report').innerHTML =
+  '<h2>Trip report</h2>' +
+  '<div>Distance: ' + (totalM/1000).toFixed(2) + ' km</div>' +
+  '<div>Total time: ' + fmt(totalSec) + '</div>' +
+  '<div>Time lost in delays: ' + fmt(delaySec) + '</div>' +
+  '<div>Moving time: ' + fmt(totalSec - delaySec) + '</div>' +
+  '<h3>Delay by reason</h3><ul>' + (reasons || '<li>No delays</li>') + '</ul>' +
+  '<h3>Each delay</h3><ul>' + (rows || '<li>None</li>') + '</ul>';
+ $('report').style.display = 'block';
+}
+
+$('startBtn').onclick = startTrip;
+$('endBtn').onclick = endTrip;
+$('reasonCard').addEventListener('click', e => {
+ if (e.target.dataset.r && currentStop) {
+  currentStop.reason = e.target.dataset.r;
+  $('reasonCard').style.display = 'none';
+ }
+});
+</script>
+</body>
+</html>
